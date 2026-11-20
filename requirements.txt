@@ -3,3 +3,4 @@ uvicorn>=0.29,<1
 python-multipart>=0.0.9
 faster-whisper>=1.0,<2
 av>=14,<16
+youtube-transcript-api>=1.2,<2

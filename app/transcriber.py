@@ -33,3 +33,29 @@ class Transcriber:
             audio_path, language="zh", initial_prompt=_PROMPT, beam_size=5, vad_filter=True
         )
         return "".join(segment.text for segment in segments).strip()
+
+    def transcribe_segments(self, media_path: str, max_seconds: float):
+        """Timed segments of a whole recording, with per-character times for splitting a line exactly.
+
+        Raises MediaTooLong before decoding the speech when the file runs over ``max_seconds``.
+        """
+        segments, info = self._load().transcribe(
+            media_path, language="zh", initial_prompt=_PROMPT, beam_size=5, vad_filter=True, word_timestamps=True
+        )
+        if info.duration and info.duration > max_seconds:
+            raise MediaTooLong(info.duration)
+        out = []
+        for segment in segments:  # lazy: the speech is decoded while iterating
+            text = segment.text.strip()
+            if not text:
+                continue
+            words = [{"w": w.word.strip(), "start": round(w.start, 3), "end": round(w.end, 3)}
+                     for w in (segment.words or []) if w.word.strip()]
+            out.append({"text": text, "start": round(segment.start, 3), "end": round(segment.end, 3), "words": words})
+        return round(info.duration or 0.0, 3), out
+
+
+class MediaTooLong(Exception):
+    def __init__(self, seconds: float):
+        super().__init__(f"{seconds:.0f}s")
+        self.seconds = seconds
