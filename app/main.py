@@ -1,9 +1,20 @@
+import hashlib
+import json
 import os
+import re
+import shutil
 import tempfile
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
+
+from .mocktest import audio as mock_audio
+from .mocktest import jobs as mock_jobs
+from .mocktest import paper as mock_paper
+from .mocktest import pipeline as mock_pipeline
 
 from .scoring import accuracy
 from .transcriber import MediaTooLong, Transcriber
@@ -103,3 +114,133 @@ async def transcribe(media: UploadFile = File(...), max_seconds: float = Form(12
     finally:
         if os.path.exists(path):
             os.unlink(path)
+
+
+# ── Mock test imports (HSK 3.0 sample papers) ────────────────────────────────
+
+MOCKTEST_DIR = Path(os.environ.get("MOCKTEST_WORK_DIR", "mocktest-jobs")).resolve()
+MAX_PDF_BYTES = int(os.environ.get("MAX_PDF_BYTES", 40 * 1024 * 1024))
+CLIP_KEY = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+app.state.mocktest_jobs = mock_jobs.JobQueue(MOCKTEST_DIR, mock_pipeline.run)
+_cut_cache: dict = {"hash": None, "rec": None}
+
+
+async def _save_upload(upload: UploadFile, path: Path, limit: int, hasher=None) -> int:
+    size = 0
+    with open(path, "wb") as handle:
+        while chunk := await upload.read(CHUNK):
+            size += len(chunk)
+            if size > limit:
+                raise HTTPException(status_code=413, detail="File quá lớn.")
+            if hasher is not None:
+                hasher.update(chunk)
+            handle.write(chunk)
+    if size == 0:
+        raise HTTPException(status_code=400, detail="File rỗng.")
+    return size
+
+
+@app.post("/mocktests/inspect")
+async def mocktest_inspect(pdf: UploadFile = File(...)):
+    """Quick checks of a sample paper PDF for the upload form: text layer, answer page, level, supported."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "paper.pdf"
+        await _save_upload(pdf, path, MAX_PDF_BYTES)
+        try:
+            return mock_paper.inspect(path)
+        except mock_paper.PaperError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/mocktests/jobs", status_code=202)
+async def mocktest_submit(job_id: str = Form(...), pdf: UploadFile = File(...), audio: UploadFile = File(...),
+                          level: int | None = Form(None)):
+    """Queues an import: the paper is read and the recording cut in the background (minutes)."""
+    jobs = app.state.mocktest_jobs
+    try:
+        folder = jobs.folder(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    state = jobs.status(job_id)
+    if state and state.get("status") in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="Job này đang chạy.")
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    suffix = (os.path.splitext(audio.filename or "")[1] or ".mp3").lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,5}", suffix):
+        suffix = ".mp3"
+    # The PDF keeps its own name (cleaned): the paper's id is made from it ("HSK2_yj_1110.pdf" → "…-1110").
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", os.path.splitext(os.path.basename(pdf.filename or ""))[0])[:60] or "paper"
+    pdf_path = folder / f"{stem}.pdf"
+    try:
+        await _save_upload(pdf, pdf_path, MAX_PDF_BYTES)
+        await _save_upload(audio, folder / f"audio{suffix}", MAX_MEDIA_BYTES)
+    except HTTPException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return jobs.submit(job_id, pdf_path, folder / f"audio{suffix}", level)
+
+
+@app.get("/mocktests/jobs/{job_id}")
+def mocktest_status(job_id: str):
+    try:
+        state = app.state.mocktest_jobs.status(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if state is None:
+        raise HTTPException(status_code=404, detail="Không có job này.")
+    return state
+
+
+@app.get("/mocktests/jobs/{job_id}/result")
+def mocktest_result(job_id: str):
+    try:
+        path = app.state.mocktest_jobs.result(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if path is None:
+        raise HTTPException(status_code=409, detail="Job chưa xong.")
+    return FileResponse(path, media_type="application/zip", filename=f"{job_id}.zip")
+
+
+@app.delete("/mocktests/jobs/{job_id}")
+def mocktest_delete(job_id: str):
+    try:
+        return {"deleted": app.state.mocktest_jobs.delete(job_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/mocktests/cut")
+async def mocktest_cut(audio: UploadFile = File(...), clips: str = Form(...)):
+    """Re-cuts clips after a person moved their marks: [{"key": "q05", "start": 61.2, "end": 75.0}] → zip of mp3s."""
+    try:
+        wanted = json.loads(clips)
+        assert isinstance(wanted, list) and 0 < len(wanted) <= 200
+        for c in wanted:
+            assert CLIP_KEY.fullmatch(str(c["key"]))
+            c["start"], c["end"] = float(c["start"]), float(c["end"])
+            assert 0 <= c["start"] < c["end"] and c["end"] - c["start"] <= 600
+    except (ValueError, KeyError, TypeError, AssertionError) as exc:
+        raise HTTPException(status_code=400, detail="Danh sách đoạn cắt không hợp lệ.") from exc
+    tmp = Path(tempfile.mkdtemp(prefix="mockcut-"))
+    try:
+        hasher = hashlib.sha256()
+        await _save_upload(audio, tmp / "source", MAX_MEDIA_BYTES, hasher)
+
+        def work():
+            # The same recording is usually cut again and again while one paper is checked: decode it once.
+            if _cut_cache["hash"] != hasher.hexdigest():
+                _cut_cache["rec"], _cut_cache["hash"] = mock_audio.Recording(tmp / "source"), hasher.hexdigest()
+            return mock_pipeline.cut(tmp / "source", wanted, tmp, _cut_cache["rec"])
+
+        result = await run_in_threadpool(work)
+    except HTTPException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    except Exception as exc:  # not audio
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise HTTPException(status_code=422, detail="Không đọc được file audio.") from exc
+    return FileResponse(result, media_type="application/zip", filename="clips.zip",
+                        background=BackgroundTask(shutil.rmtree, tmp, True))
