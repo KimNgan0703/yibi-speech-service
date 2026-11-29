@@ -50,6 +50,25 @@ class ApiTest(unittest.TestCase):
         app.state.transcriber = StubTranscriber(error=RuntimeError("bad audio"))
         self.assertEqual(self.post().status_code, 503)
 
+    def test_returns_how_sure_whisper_was_of_each_character(self):
+        app.state.transcriber = StubScoredTranscriber("你好", [{"c": "你", "p": 0.97}, {"c": "好", "p": 0.31}])
+        body = self.post(target="你好").json()
+        self.assertEqual(body["accuracy"], 1.0)
+        self.assertEqual(body["chars"], [{"c": "你", "p": 0.97}, {"c": "好", "p": 0.31}])
+
+    def test_a_transcriber_without_probabilities_still_scores(self):
+        app.state.transcriber = StubTranscriber("你好")
+        self.assertNotIn("chars", self.post(target="你好").json())
+
+
+class StubScoredTranscriber(StubTranscriber):
+    def __init__(self, text, chars):
+        super().__init__(text)
+        self.chars = chars
+
+    def transcribe_scored(self, path):
+        return self.text, self.chars
+
 
 if __name__ == "__main__":
     unittest.main()

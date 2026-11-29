@@ -34,6 +34,28 @@ class Transcriber:
         )
         return "".join(segment.text for segment in segments).strip()
 
+    def transcribe_scored(self, audio_path: str):
+        """The text heard and, for each character of it, how sure Whisper was (0 to 1).
+
+        Whisper tends to write the word it expects, so a character it wrote with a low probability was probably not
+        said clearly, even when it is the right one. Per-word probabilities come from ``word_timestamps``; for Chinese
+        a "word" is about one character, and every character of a longer one gets that word's probability.
+        """
+        segments, _ = self._load().transcribe(
+            audio_path, language="zh", initial_prompt=_PROMPT, beam_size=5, vad_filter=True, word_timestamps=True
+        )
+        text, chars = [], []
+        for segment in segments:
+            words = segment.words or []
+            if not words:
+                text.append(segment.text)
+                chars.extend({"c": c, "p": None} for c in segment.text if not c.isspace())
+                continue
+            for word in words:
+                text.append(word.word)
+                chars.extend({"c": c, "p": round(float(word.probability), 4)} for c in word.word if not c.isspace())
+        return "".join(text).strip(), chars
+
     def transcribe_segments(self, media_path: str, max_seconds: float):
         """Timed segments of a whole recording, with per-character times for splitting a line exactly.
 

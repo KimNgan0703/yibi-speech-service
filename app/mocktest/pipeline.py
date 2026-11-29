@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from . import audio, paper
+from . import audio, speaking, paper
 
 Progress = Callable[[str, int, str], None]
 
@@ -64,7 +64,8 @@ def run(pdf_path: str | Path, audio_path: str | Path, work: str | Path, level: i
     say = progress or (lambda step, pct, msg: None)
 
     say("pdf", 3, "Đang đọc đề PDF")
-    exam = paper.extract(pdf_path, work, level)
+    spoken = speaking.is_speaking(pdf_path)   # an HSK 口语 paper: parts and pictures from the PDF, words heard from the audio
+    exam = speaking.extract(pdf_path, work) if spoken else paper.extract(pdf_path, work, level)
     listening = [s for s in exam["sections"] if s["skill"] == "listening"]
 
     if transcript is None:
@@ -74,7 +75,9 @@ def run(pdf_path: str | Path, audio_path: str | Path, work: str | Path, level: i
 
     say("split", 82, "Đang cắt audio theo câu")
     rec = audio.Recording(audio_path)
-    if listening:
+    if spoken:
+        exam["audio"] = {"problems": speaking.split(exam, transcript["segments"], rec, work)}
+    elif listening:
         audio.split(exam, transcript["segments"], rec, work)
     (work / "peaks.json").write_text(json.dumps(rec.peaks()), encoding="utf-8")
     exam["audio"] = {**exam.get("audio", {}), "source": Path(audio_path).name, "duration": round(rec.duration, 2)}

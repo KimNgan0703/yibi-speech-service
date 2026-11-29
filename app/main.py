@@ -15,6 +15,7 @@ from .mocktest import audio as mock_audio
 from .mocktest import jobs as mock_jobs
 from .mocktest import paper as mock_paper
 from .mocktest import pipeline as mock_pipeline
+from .mocktest import speaking as mock_speaking
 
 from .scoring import accuracy
 from .transcriber import MediaTooLong, Transcriber
@@ -53,8 +54,14 @@ async def score_speech(audio: UploadFile = File(...), target_text: str = Form(..
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
         handle.write(data)
         path = handle.name
+    transcriber = app.state.transcriber
+    chars = None
     try:
-        transcript = app.state.transcriber.transcribe(path)
+        # chars: each character heard with Whisper's probability, so the backend can flag what was not said clearly.
+        if hasattr(transcriber, "transcribe_scored"):
+            transcript, chars = transcriber.transcribe_scored(path)
+        else:
+            transcript = transcriber.transcribe(path)
     except Exception as exc:  # a corrupt file or a missing model must not look like a wrong answer
         raise HTTPException(status_code=503, detail=f"Could not transcribe the audio: {exc}") from exc
     finally:
@@ -64,7 +71,10 @@ async def score_speech(audio: UploadFile = File(...), target_text: str = Form(..
         score = accuracy(target_text, transcript)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"transcript": transcript, "accuracy": round(score, 4), "target_text": target_text}
+    body = {"transcript": transcript, "accuracy": round(score, 4), "target_text": target_text}
+    if chars is not None:
+        body["chars"] = chars
+    return body
 
 
 @app.get("/youtube/languages")
@@ -148,6 +158,8 @@ async def mocktest_inspect(pdf: UploadFile = File(...)):
         path = Path(tmp) / "paper.pdf"
         await _save_upload(pdf, path, MAX_PDF_BYTES)
         try:
+            if mock_speaking.is_speaking(path):
+                return mock_speaking.inspect(path)
             return mock_paper.inspect(path)
         except mock_paper.PaperError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
