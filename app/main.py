@@ -11,6 +11,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
+from pydantic import BaseModel, Field
+
+from .align import AlignError, align_video
 from .mocktest import audio as mock_audio
 from .mocktest import jobs as mock_jobs
 from .mocktest import paper as mock_paper
@@ -20,6 +23,7 @@ from .mocktest import speaking as mock_speaking
 from .scoring import accuracy
 from .transcriber import MediaTooLong, Transcriber
 from .youtube import TranscriptError, YouTubeTranscripts, parse_video_id
+from .youtube_list import ListError as YoutubeListError, channel_info as youtube_channel_info, list_videos as youtube_list_videos
 
 MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", 5 * 1024 * 1024))
 MAX_MEDIA_BYTES = int(os.environ.get("MAX_MEDIA_BYTES", 120 * 1024 * 1024))
@@ -87,6 +91,48 @@ def youtube_languages(video: str):
 def youtube_transcript(video: str, language: str | None = None, generated: bool | None = None):
     """One subtitle track as timed segments; without ``language`` the best simplified Chinese track."""
     return app.state.youtube.transcript(parse_video_id(video), language or None, generated)
+
+
+@app.get("/youtube/list")
+def youtube_list(url: str, start: int = 1, limit: int = 50):
+    """The videos of a playlist, a channel or one video link (id, title, length, channel), a page at a time."""
+    try:
+        return youtube_list_videos(url, start, limit)
+    except YoutubeListError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+@app.get("/youtube/channel")
+def youtube_channel(url: str):
+    """A channel's name, @handle, avatar, banner, subscriber count and description."""
+    try:
+        return youtube_channel_info(url)
+    except YoutubeListError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+class AlignLine(BaseModel):
+    text: str
+    start: float | None = None
+    end: float | None = None
+
+
+class AlignRequest(BaseModel):
+    video: str
+    lines: list[AlignLine] = Field(min_length=1, max_length=2000)
+
+
+@app.post("/youtube/align")
+async def youtube_align(request: AlignRequest):
+    """New times for a lesson's lines, from where Whisper hears them in the video's audio (downloaded, then removed)."""
+    lines = [line.model_dump() for line in request.lines]
+    try:
+        # minutes of CPU work: off the event loop so /health and scoring keep answering
+        return await run_in_threadpool(align_video, request.video, lines, app.state.transcriber)
+    except AlignError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
+    except MediaTooLong as exc:
+        raise HTTPException(status_code=422, detail={"code": "TOO_LONG", "message": f"Video dài {exc.seconds / 60:.0f} phút, quá giới hạn."}) from exc
 
 
 @app.post("/transcribe")
