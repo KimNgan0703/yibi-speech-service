@@ -1,0 +1,11 @@
+.git
+.github
+.venv
+__pycache__
+*.pyc
+mocktest-jobs
+tests
+.env
+.env.*
+Dockerfile
+README.md
