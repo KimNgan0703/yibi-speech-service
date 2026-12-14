@@ -1,9 +1,12 @@
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -29,7 +32,21 @@ MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", 5 * 1024 * 1024))
 MAX_MEDIA_BYTES = int(os.environ.get("MAX_MEDIA_BYTES", 120 * 1024 * 1024))
 CHUNK = 1024 * 1024
 
-app = FastAPI(title="Yibi speech service")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # In the background: the service answers at once, and a model that cannot load is reported by the first request.
+    threading.Thread(target=_warm_up, args=(app.state.transcriber,), daemon=True).start()
+    yield
+
+
+def _warm_up(transcriber) -> None:
+    try:
+        transcriber.warm_up()
+    except Exception:
+        logging.getLogger("uvicorn.error").warning("Could not load the Whisper model yet", exc_info=True)
+
+
+app = FastAPI(title="Yibi speech service", lifespan=lifespan)
 app.state.transcriber = Transcriber()
 app.state.youtube = YouTubeTranscripts()
 

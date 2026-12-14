@@ -12,13 +12,14 @@ python -m venv .venv
 .venv/Scripts/python -m uvicorn app.main:app --port 8001
 ```
 
-The first request downloads the Whisper model (about 150 MB for `base`) and loads it; later requests reuse it. `GET /health` answers at once and says whether the model is loaded.
+The Whisper model (about 150 MB for `base`, downloaded the first time) loads in the background as the service starts. `GET /health` answers at once and says whether the model is loaded.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `WHISPER_MODEL` | `base` | model size: `tiny`, `base`, `small`, ... |
 | `WHISPER_DEVICE` | `cpu` | `cpu` or `cuda` |
 | `WHISPER_COMPUTE` | `int8` | quantisation, `int8` on CPU |
+| `WHISPER_THREADS` | half the CPUs, at most 6 | CPU threads for one transcription |
 | `MAX_AUDIO_BYTES` | `5242880` | largest recording accepted by `/score-speech` |
 | `MAX_MEDIA_BYTES` | `125829120` | largest file accepted by `/transcribe` |
 
