@@ -1,0 +1,128 @@
+# Speech-service pipeline: build → lint → test → security → package → deploy.
+# Pull requests run the checks only; a push to main also publishes the image and deploys it to staging.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/kimngan0703/yibi-speech-service
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  build:
+    name: 1 · Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: The app imports
+        run: python -c "import app.main"
+
+  lint:
+    name: 2 · Lint (ruff)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip }
+      - run: pip install ruff
+      # Errors, undefined names, unused imports: the rules that find real mistakes.
+      - run: ruff check --isolated --select E4,E7,E9,F app tests
+
+  test:
+    name: 3 · Test (pytest, coverage)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip }
+      - run: pip install -r requirements.txt pytest pytest-cov
+      # Tests use fakes: no network and no Whisper model download.
+      # The scoring, alignment and API modules (the core of the service) must stay at 70% or more.
+      - name: pytest
+        run: |
+          pytest -q --cov=app --cov-report=xml --cov-report=term
+          pytest -q --cov=app.scoring --cov=app.align --cov=app.main --cov-fail-under=70
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: coverage-report, path: coverage.xml, retention-days: 14 }
+
+  security:
+    name: 4 · Security scan
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: gitleaks (whole history)
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.30.1 git /repo --no-banner --redact
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip }
+      - name: pip-audit (dependencies)
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt
+
+  package:
+    name: 5 · Package (image → GHCR)
+    needs: [lint, test, security]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:main
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-staging:
+    name: 6 · Deploy staging
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: { name: staging, url: "https://yibilearning.me" }
+    permissions: { contents: read, packages: read }
+    steps:
+      - name: SSH key
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+      # The server waits for /health and goes back to the previous image if the new one is not healthy.
+      # Speech has no public address (only the backend calls it), so there is no curl smoke test here.
+      - name: Deploy ${{ github.sha }}
+        run: |
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" \
+            | ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" deploy staging speech "${{ github.sha }}"
