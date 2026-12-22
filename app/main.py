@@ -292,12 +292,15 @@ async def mocktest_cut(audio: UploadFile = File(...), clips: str = Form(...)):
     """Re-cuts clips after a person moved their marks: [{"key": "q05", "start": 61.2, "end": 75.0}] → zip of mp3s."""
     try:
         wanted = json.loads(clips)
-        assert isinstance(wanted, list) and 0 < len(wanted) <= 200
+        if not (isinstance(wanted, list) and 0 < len(wanted) <= 200):
+            raise ValueError("clip list")
         for c in wanted:
-            assert CLIP_KEY.fullmatch(str(c["key"]))
+            if not CLIP_KEY.fullmatch(str(c["key"])):
+                raise ValueError("clip key")
             c["start"], c["end"] = float(c["start"]), float(c["end"])
-            assert 0 <= c["start"] < c["end"] and c["end"] - c["start"] <= 600
-    except (ValueError, KeyError, TypeError, AssertionError) as exc:
+            if not (0 <= c["start"] < c["end"] and c["end"] - c["start"] <= 600):
+                raise ValueError("clip range")
+    except (ValueError, KeyError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Danh sách đoạn cắt không hợp lệ.") from exc
     tmp = Path(tempfile.mkdtemp(prefix="mockcut-"))
     try:
